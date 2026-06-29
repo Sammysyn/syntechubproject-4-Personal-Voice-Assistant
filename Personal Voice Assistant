@@ -1,0 +1,523 @@
+"""
+╔══════════════════════════════════════════════════════════════════════╗
+║              ARIA - AI-Powered Voice Assistant                      ║
+║              Robust, Cross-Platform, Production-Ready               ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+REQUIREMENTS (install before running):
+    pip install SpeechRecognition pyttsx3 gTTS pygame requests
+
+OPTIONAL (for microphone support):
+    pip install pyaudio
+    - macOS:   brew install portaudio && pip install pyaudio
+    - Ubuntu:  sudo apt-get install python3-pyaudio
+    - Windows: pip install pyaudio  (usually works directly)
+
+USAGE:
+    python voice_assistant.py             # Full voice mode
+    python voice_assistant.py --text      # Text-input mode (no mic needed)
+    python voice_assistant.py --tts gtts  # Use gTTS (online) instead of pyttsx3
+    python voice_assistant.py --help      # Show help
+
+SAMPLE COMMANDS:
+    "What time is it?"
+    "What's today's date?"
+    "Open browser" / "Open YouTube" / "Open calculator"
+    "Search for Python tutorials"
+    "Search Wikipedia for Albert Einstein"
+    "Tell me a joke"
+    "Flip a coin"
+    "Roll a dice"
+    "What's the weather in London?"
+    "Set a timer for 5 minutes"
+    "Help" / "List commands"
+    "Exit" / "Quit" / "Goodbye"
+"""
+
+# ──────────────────────────────────────────────────────────────────────
+# Standard Library Imports
+# ──────────────────────────────────────────────────────────────────────
+import argparse
+import datetime
+import io
+import logging
+import os
+import platform
+import queue
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from dataclasses import dataclass, field
+from enum import Enum, auto
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+# ──────────────────────────────────────────────────────────────────────
+# Logging Setup
+# ──────────────────────────────────────────────────────────────────────
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("ARIA")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Dependency Management — graceful degradation
+# ──────────────────────────────────────────────────────────────────────
+def _try_import(module: str, package: str = None):
+    """Import a module; return None and warn if unavailable."""
+    try:
+        import importlib
+        return importlib.import_module(module)
+    except ImportError:
+        pkg = package or module
+        log.warning("Optional dependency '%s' not found. Install: pip install %s", module, pkg)
+        return None
+
+
+speech_recognition = _try_import("speech_recognition", "SpeechRecognition")
+pyttsx3_mod = _try_import("pyttsx3")
+gtts_mod = _try_import("gtts", "gTTS")
+pygame_mod = _try_import("pygame")
+requests_mod = _try_import("requests")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Enums & Data Classes
+# ──────────────────────────────────────────────────────────────────────
+class TTSEngine(Enum):
+    PYTTSX3 = auto()   # Offline, cross-platform
+    GTTS = auto()       # Online, better quality
+    PRINT = auto()      # Fallback: just print to console
+
+
+class ListenMode(Enum):
+    MICROPHONE = auto()
+    TEXT_INPUT = auto()
+
+
+@dataclass
+class CommandRule:
+    """A single command pattern → action mapping."""
+    patterns: List[str]                   # regex patterns to match
+    action: Callable[["VoiceAssistant", re.Match], str]  # handler function
+    description: str                      # human-readable description
+    examples: List[str] = field(default_factory=list)
+
+
+@dataclass
+class AssistantConfig:
+    tts_engine: TTSEngine = TTSEngine.PYTTSX3
+    listen_mode: ListenMode = ListenMode.MICROPHONE
+    language: str = "en-US"
+    speech_rate: int = 175          # words per minute (pyttsx3)
+    speech_volume: float = 0.9      # 0.0 – 1.0 (pyttsx3)
+    recognition_timeout: int = 5    # seconds to wait for speech
+    phrase_timeout: int = 10        # max phrase duration
+    ambient_duration: float = 1.0   # seconds to calibrate noise
+    max_retries: int = 3            # recognition retries on failure
+    wake_word: Optional[str] = None # e.g. "aria" to require wake word
+    name: str = "ARIA"
+
+
+# ──────────────────────────────────────────────────────────────────────
+# TTS Engines
+# ──────────────────────────────────────────────────────────────────────
+class BaseTTS:
+    def speak(self, text: str) -> None:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+class Pyttsx3TTS(BaseTTS):
+    def __init__(self, rate: int = 175, volume: float = 0.9):
+        if pyttsx3_mod is None:
+            raise RuntimeError("pyttsx3 not installed")
+        self._engine = pyttsx3_mod.init()
+        self._engine.setProperty("rate", rate)
+        self._engine.setProperty("volume", volume)
+        # Prefer a female voice if available
+        voices = self._engine.getProperty("voices")
+        for v in voices:
+            if "female" in v.name.lower() or "zira" in v.name.lower() or "samantha" in v.name.lower():
+                self._engine.setProperty("voice", v.id)
+                break
+        log.info("TTS engine: pyttsx3 (offline)")
+
+    def speak(self, text: str) -> None:
+        self._engine.say(text)
+        self._engine.runAndWait()
+
+    def close(self) -> None:
+        try:
+            self._engine.stop()
+        except Exception:
+            pass
+
+
+class GttsTTS(BaseTTS):
+    def __init__(self, lang: str = "en"):
+        if gtts_mod is None:
+            raise RuntimeError("gTTS not installed")
+        if pygame_mod is None:
+            raise RuntimeError("pygame not installed (needed for gTTS playback)")
+        pygame_mod.mixer.init()
+        self._lang = lang
+        log.info("TTS engine: gTTS (online, requires internet)")
+
+    def speak(self, text: str) -> None:
+        try:
+            tts = gtts_mod.gTTS(text=text, lang=self._lang, slow=False)
+            buf = io.BytesIO()
+            tts.write_to_fp(buf)
+            buf.seek(0)
+            pygame_mod.mixer.music.load(buf)
+            pygame_mod.mixer.music.play()
+            while pygame_mod.mixer.music.get_busy():
+                time.sleep(0.05)
+        except Exception as e:
+            log.error("gTTS speak error: %s", e)
+            print(f"[ARIA] {text}")  # fallback to print
+
+    def close(self) -> None:
+        try:
+            pygame_mod.mixer.quit()
+        except Exception:
+            pass
+
+
+class PrintTTS(BaseTTS):
+    """Fallback: prints response to console."""
+    def __init__(self):
+        log.info("TTS engine: console print (no audio)")
+
+    def speak(self, text: str) -> None:
+        print(f"\n🔊 ARIA: {text}\n")
+
+
+def build_tts(config: AssistantConfig) -> BaseTTS:
+    """Factory — tries requested engine, falls back gracefully."""
+    if config.tts_engine == TTSEngine.GTTS:
+        try:
+            return GttsTTS()
+        except RuntimeError as e:
+            log.warning("gTTS unavailable (%s), falling back to pyttsx3", e)
+    if config.tts_engine in (TTSEngine.PYTTSX3, TTSEngine.GTTS):
+        try:
+            return Pyttsx3TTS(rate=config.speech_rate, volume=config.speech_volume)
+        except RuntimeError as e:
+            log.warning("pyttsx3 unavailable (%s), falling back to print", e)
+    return PrintTTS()
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Speech Recognition
+# ──────────────────────────────────────────────────────────────────────
+class SpeechListener:
+    """Wraps SpeechRecognition with calibration and retry logic."""
+
+    def __init__(self, config: AssistantConfig):
+        if speech_recognition is None:
+            raise RuntimeError("SpeechRecognition not installed. Run: pip install SpeechRecognition")
+        self._sr = speech_recognition
+        self._config = config
+        self._recognizer = self._sr.Recognizer()
+        self._recognizer.dynamic_energy_threshold = True
+        self._calibrated = False
+
+    def calibrate(self) -> None:
+        """Adjust for ambient noise once at startup."""
+        try:
+            with self._sr.Microphone() as src:
+                print("🎙️  Calibrating for ambient noise... (stay quiet)")
+                self._recognizer.adjust_for_ambient_noise(src, duration=self._config.ambient_duration)
+                self._calibrated = True
+                print("✅  Calibration complete. Ready to listen!\n")
+        except Exception as e:
+            log.warning("Calibration failed: %s", e)
+
+    def listen(self) -> Optional[str]:
+        """
+        Listen for a single utterance.
+        Returns transcribed text or None on failure.
+        """
+        for attempt in range(1, self._config.max_retries + 1):
+            try:
+                with self._sr.Microphone() as src:
+                    if not self._calibrated:
+                        self._recognizer.adjust_for_ambient_noise(src, duration=0.5)
+                    print("🎙️  Listening...", end="", flush=True)
+                    audio = self._recognizer.listen(
+                        src,
+                        timeout=self._config.recognition_timeout,
+                        phrase_time_limit=self._config.phrase_timeout,
+                    )
+                    print(" processing...", end="", flush=True)
+                    text = self._recognizer.recognize_google(
+                        audio, language=self._config.language
+                    )
+                    print(f"\r🗣️  You said: \"{text}\"" + " " * 20)
+                    return text.lower().strip()
+
+            except self._sr.WaitTimeoutError:
+                print(f"\r⏰  No speech detected (attempt {attempt}/{self._config.max_retries})")
+                if attempt < self._config.max_retries:
+                    continue
+            except self._sr.UnknownValueError:
+                print(f"\r❓  Could not understand audio (attempt {attempt}/{self._config.max_retries})")
+                if attempt < self._config.max_retries:
+                    continue
+            except self._sr.RequestError as e:
+                log.error("Google Speech API error: %s", e)
+                print("\r❌  Speech recognition service unavailable.")
+                return None
+            except OSError as e:
+                log.error("Microphone error: %s", e)
+                print(f"\r❌  Microphone error: {e}")
+                print("    Tip: Make sure a microphone is connected, or run with --text flag.")
+                return None
+            except Exception as e:
+                log.error("Unexpected recognition error: %s", e)
+                return None
+
+        return None
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Timer Thread
+# ──────────────────────────────────────────────────────────────────────
+class TimerThread(threading.Thread):
+    def __init__(self, seconds: int, label: str, callback: Callable[[str], None]):
+        super().__init__(daemon=True)
+        self.seconds = seconds
+        self.label = label
+        self.callback = callback
+
+    def run(self):
+        time.sleep(self.seconds)
+        self.callback(f"⏰ Timer '{self.label}' is done!")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Command Handlers (pure functions returning response strings)
+# ──────────────────────────────────────────────────────────────────────
+JOKES = [
+    "Why do programmers prefer dark mode? Because light attracts bugs!",
+    "Why did the developer go broke? Because he used up all his cache.",
+    "How many programmers does it take to change a light bulb? None — it's a hardware problem.",
+    "Why do Java developers wear glasses? Because they don't C sharp!",
+    "A SQL query walks into a bar, walks up to two tables and asks: 'Can I join you?'",
+    "What's a computer's favourite snack? Microchips.",
+    "I told my computer I needed a break. Now it won't stop sending me Kit Kat ads.",
+]
+
+AFFIRMATIONS = [
+    "You're doing great!", "Keep up the amazing work!", "You've got this!",
+    "Believe in yourself!", "Every day is a new opportunity!",
+]
+
+
+def _open_app(name: str, urls: Dict[str, str]) -> str:
+    """Open a named application or fall back to a web URL."""
+    system = platform.system()
+    app_lower = name.lower()
+
+    # Platform-specific app launch commands
+    app_map: Dict[str, Dict[str, str]] = {
+        "calculator": {
+            "Darwin": "open -a Calculator",
+            "Windows": "start calc",
+            "Linux": "gnome-calculator || kcalc || xcalc",
+        },
+        "notepad": {
+            "Darwin": "open -a TextEdit",
+            "Windows": "start notepad",
+            "Linux": "gedit || kate || mousepad || xed",
+        },
+        "file manager": {
+            "Darwin": "open ~",
+            "Windows": "start explorer",
+            "Linux": "nautilus || dolphin || thunar",
+        },
+        "terminal": {
+            "Darwin": "open -a Terminal",
+            "Windows": "start cmd",
+            "Linux": "x-terminal-emulator || gnome-terminal || xterm",
+        },
+    }
+
+    if app_lower in app_map and system in app_map[app_lower]:
+        cmd = app_map[app_lower][system]
+        try:
+            subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return f"Opening {name}."
+        except Exception as e:
+            log.warning("Failed to open app %s: %s", name, e)
+
+    # URL-based fallback
+    if app_lower in urls:
+        webbrowser.open(urls[app_lower])
+        return f"Opening {name} in your browser."
+
+    # Generic browser open
+    webbrowser.open("https://www.google.com")
+    return f"I couldn't find '{name}', so I opened your browser instead."
+
+
+def _get_weather(city: str) -> str:
+    """Fetch weather using Open-Meteo (free, no API key)."""
+    if requests_mod is None:
+        webbrowser.open(f"https://wttr.in/{city.replace(' ', '+')}")
+        return f"Opening weather for {city} in your browser."
+    try:
+        # Geocode city name
+        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={city}&count=1&language=en&format=json"
+        geo_resp = requests_mod.get(geo_url, timeout=5)
+        geo_data = geo_resp.json()
+        if not geo_data.get("results"):
+            return f"I couldn't find weather data for {city}."
+        loc = geo_data["results"][0]
+        lat, lon = loc["latitude"], loc["longitude"]
+        loc_name = loc.get("name", city)
+
+        # Fetch current weather
+        wx_url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+            f"&current_weather=true&temperature_unit=celsius"
+        )
+        wx_resp = requests_mod.get(wx_url, timeout=5)
+        wx = wx_resp.json().get("current_weather", {})
+        temp = wx.get("temperature", "?")
+        wind = wx.get("windspeed", "?")
+        code = wx.get("weathercode", -1)
+        desc = _wmo_description(code)
+        return (
+            f"Weather in {loc_name}: {desc}, {temp}°C, "
+            f"wind speed {wind} km/h."
+        )
+    except Exception as e:
+        log.warning("Weather fetch error: %s", e)
+        webbrowser.open(f"https://wttr.in/{city.replace(' ', '+')}")
+        return f"Couldn't fetch weather data. Opening browser for {city}."
+
+
+def _wmo_description(code: int) -> str:
+    """Map WMO weather interpretation codes to human text."""
+    mapping = {
+        0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast",
+        45: "fog", 48: "icy fog", 51: "light drizzle", 53: "moderate drizzle",
+        55: "heavy drizzle", 61: "light rain", 63: "moderate rain", 65: "heavy rain",
+        71: "light snow", 73: "moderate snow", 75: "heavy snow",
+        80: "light showers", 81: "moderate showers", 82: "heavy showers",
+        95: "thunderstorm", 96: "thunderstorm with hail", 99: "heavy thunderstorm with hail",
+    }
+    return mapping.get(code, "mixed conditions")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# The Voice Assistant
+# ──────────────────────────────────────────────────────────────────────
+class VoiceAssistant:
+    """
+    Main assistant class.
+    Owns the command registry, TTS, and listen loop.
+    """
+
+    BROWSER_URLS = {
+        "youtube": "https://youtube.com",
+        "google": "https://google.com",
+        "gmail": "https://mail.google.com",
+        "maps": "https://maps.google.com",
+        "github": "https://github.com",
+        "wikipedia": "https://wikipedia.org",
+        "reddit": "https://reddit.com",
+        "spotify": "https://open.spotify.com",
+        "netflix": "https://netflix.com",
+        "twitter": "https://twitter.com",
+        "x": "https://x.com",
+        "linkedin": "https://linkedin.com",
+        "amazon": "https://amazon.com",
+        "news": "https://news.google.com",
+    }
+
+    def __init__(self, config: AssistantConfig):
+        self.config = config
+        self.running = False
+        self.active_timers: List[TimerThread] = []
+        self.command_history: List[str] = []
+        self.tts = build_tts(config)
+        self._rules: List[CommandRule] = self._build_rules()
+
+        if config.listen_mode == ListenMode.MICROPHONE:
+            try:
+                self.listener = SpeechListener(config)
+            except RuntimeError as e:
+                log.warning("Microphone disabled: %s — switching to text mode.", e)
+                self.config.listen_mode = ListenMode.TEXT_INPUT
+                self.listener = None
+        else:
+            self.listener = None
+
+    # ── Rule Registry ──────────────────────────────────────────────────
+    def _build_rules(self) -> List[CommandRule]:
+        """
+        Register all command patterns.
+        Patterns are matched in order; first match wins.
+        Use named groups in regex for clean extraction.
+        """
+        rules: List[CommandRule] = [
+
+            # ── Exit ────────────────────────────────────────────────
+            CommandRule(
+                patterns=[r"\b(exit|quit|goodbye|bye|shut ?down|stop)\b"],
+                action=lambda a, m: a._cmd_exit(),
+                description="Exit the assistant",
+                examples=["exit", "quit", "goodbye"],
+            ),
+
+            # ── Help ────────────────────────────────────────────────
+            CommandRule(
+                patterns=[r"\b(help|commands|what can you do|list commands)\b"],
+                action=lambda a, m: a._cmd_help(),
+                description="Show available commands",
+                examples=["help", "list commands", "what can you do"],
+            ),
+
+            # ── Time ────────────────────────────────────────────────
+            CommandRule(
+                patterns=[
+                    r"\b(what(?:'s| is) the time|what time is it|current time|tell me the time)\b"
+                ],
+                action=lambda a, m: a._cmd_time(),
+                description="Tell the current time",
+                examples=["what time is it?", "tell me the time"],
+            ),
+
+            # ── Date ────────────────────────────────────────────────
+            CommandRule(
+                patterns=[
+                    r"\b(what(?:'s| is) (?:the )?(?:today'?s? )?date|what day is (?:it|today)|today'?s? date)\b"
+                ],
+                action=lambda a, m: a._cmd_date(),
+                description="Tell today's date",
+                examples=["what's today's date?", "what day is it?"],
+            ),
+
+            # ── Weather ─────────────────────────────────────────────
+            CommandRule(
+                patterns=[
+                    r"\bweather\b(?:.+?\bin\b\s+(?P<city1>[\w\s]+))?",
+                    r"\bwhat(?:'s| is) (?:it like|the weather) in (?P<city2>[\w\s]+)",
+                ],
+                action=lambda a, m: a._cmd_weather(m),
+                description="Get weather for a city",
+                examples=["weather in London", "what's the weather 
